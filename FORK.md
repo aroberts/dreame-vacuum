@@ -57,6 +57,11 @@ Do not run the `install` script. It downloads upstream's release zip, `frontend.
    Upstream keeps its advanced map services out of `services.yaml` on purpose, because calling them with empty
    fields can remove map objects (see upstream #1826). The services above only add or remove what they are given.
 
+### CI
+
+7. **HACS validation ignores the `topics` and `issues` checks.** Fork-local, in `.github/workflows/validate.yaml`.
+   The GitHub mirror has no topics and has issues disabled. HACS requires both only for its default store listing.
+
 ## Considered and not taken
 
 Candidates came from a fork-network survey on 2026-11-09: the 60 most recently pushed forks, all pushed after
