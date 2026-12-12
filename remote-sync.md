@@ -12,6 +12,17 @@ This fork automatically tracks upstream releases from [Tasshack/dreame-vacuum](h
 
 There is no Docker build. This is a Home Assistant custom integration, installed through HACS from GitHub (see **GitHub mirror and HACS releases**).
 
+## Release notes
+
+After each sync, `scripts/release-notes.mjs` creates a Gitea release for every tag this fork built and copies in the upstream GitHub release notes. Upstream often publishes its release after the tag, so each run retries the tags that still have none. A tag that upstream never publishes notes for stays a bare tag. Upstream edits made after the copy are not picked up.
+
+To run it by hand from a clone:
+
+```bash
+GITHUB_REPOSITORY=forks/dreame-vacuum UPSTREAM_REPO=Tasshack/dreame-vacuum NOTES_VIA_TEA=1 NOTES_DRY_RUN=1 \
+  node scripts/release-notes.mjs
+```
+
 ## GitHub mirror and HACS releases
 
 HACS only installs from GitHub, and it offers updates from GitHub Releases, not bare tags. Two pieces connect the Gitea sync to HACS:
