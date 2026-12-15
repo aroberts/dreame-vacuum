@@ -7,14 +7,18 @@ This fork automatically tracks upstream releases from [Tasshack/dreame-vacuum](h
 - The `sync-upstream.yml` Gitea workflow runs every 6 hours (and can be triggered manually)
 - It builds the set of upstream tags that match `TAG_FILTER`, sort above the latest stable tag on origin, and are not on origin yet. `TAG_FILTER` is the canonical default `^v[0-9]+\.`, so upstream betas (`v2.0.0b25` style) are built as well as stable `vX.Y.Z` releases
 - For each new tag, it cherry-picks the single squashed commit from the `standalone` branch
+- On a cherry-pick conflict, it hands the conflicted paths to `scripts/sync-resolve` (see **Fork hooks**)
+- Before pushing, it runs `scripts/sync-verify` on the built tree
 - On success: pushes the tag to origin
-- On a cherry-pick conflict for a tag: that tag is skipped and reported, the remaining tags still build, and the run exits non-zero at the end (which fires the failure notification below)
+- On a conflict the resolver does not settle, or a build the verifier rejects: that tag is skipped and reported, the remaining tags still build, and the run exits non-zero at the end (which fires the failure notification below)
 
 There is no Docker build. This is a Home Assistant custom integration, installed through HACS from GitHub (see **GitHub mirror and HACS releases**).
 
 ## Release notes
 
 After each sync, `scripts/release-notes.mjs` creates a Gitea release for every tag this fork built and copies in the upstream GitHub release notes. Upstream often publishes its release after the tag, so each run retries the tags that still have none. A tag that upstream never publishes notes for stays a bare tag. Upstream edits made after the copy are not picked up.
+
+A release whose conflicts `sync-resolve` settled starts with an **Auto-resolved build** line naming the files. The line comes from an `Auto-resolved: <paths>` annotation that `sync-upstream.sh` puts on the tag. A tag without upstream notes gets no release, so for that tag the warning in the sync run is the only record.
 
 To run it by hand from a clone:
 
@@ -64,6 +68,37 @@ Two non-obvious constraints shape how it does that:
 | `standalone` | Single squashed commit of all standalone changes. The sync script cherry-picks this onto new upstream tags, then updates the branch with the freshest diff. |
 | `master` | Tracks upstream. Not modified by automation. |
 
+## Fork hooks
+
+`sync-upstream.sh` is the canonical engine, shared by every perpetual fork. This fork adds two hooks in `scripts/`. The engine reads each one from a commit, not the working tree, so the version that runs ships with the `standalone` being applied.
+
+### `sync-resolve`
+
+Upstream regenerates the obfuscated `FRONTEND` blob in `const.py` on every release, and the fork deletes it, so most new tags conflict there. When a cherry-pick stops, the engine calls `sync-resolve` with the conflicted paths. It handles these paths:
+
+| Path | Resolution |
+|---|---|
+| `custom_components/dreame_vacuum/const.py` | Upstream's file, without `CONF_DVC_KEY` and the `FRONTEND` and `DVC` blocks |
+| `custom_components/dreame_vacuum/manifest.json` | Upstream's file, without `"after_dependencies": ["lovelace"]` |
+| `custom_components/dreame_vacuum/frontend.py` | Deleted |
+
+Each resolution rebuilds the file from upstream's version on raw bytes, which keeps upstream's CRLF lines intact. A resolution is used only if it reproduces the fork's own change: applied to the file at `standalone^`, it must give the file at `standalone`. When a fork change to one of these files goes beyond what the resolver knows, that check fails and the conflict goes to a human. Update `sync-resolve` in the same change.
+
+The resolver resolves every conflicted path or none. One unknown path, and the engine aborts the pick as before. The engine then checks that no path is left unmerged and no conflict markers remain. A tag built this way is published without human review, so the run logs a `::warning::` and the release says so (see **Release notes**).
+
+### `sync-verify`
+
+`sync-verify` checks the built tree before each tag is pushed, whether the pick was clean or resolved. A clean merge can bring the DVC loader back with no conflict at all. It fails the build on any of these:
+
+- `frontend.py` exists
+- `const.py` defines `FRONTEND`, `DVC` or `CONF_DVC_KEY`
+- a module imports `frontend`, or references `api.tasshack.com`
+- a module does not compile
+- `manifest.json` depends on `lovelace`
+- `hacs.json` installs from the release zip
+
+`publish` runs it too. `SYNC_SKIP_VERIFY=1 ./scripts/sync-upstream.sh publish <tag>` skips it, with a warning.
+
 ## Scripts
 
 ### Full sync (automated)
@@ -80,13 +115,13 @@ Fetches upstream, finds new tags, cherry-picks standalone onto each, tags, and p
 ./scripts/sync-upstream.sh publish <tag>
 ```
 
-Tags the current HEAD and pushes. Also updates the `standalone` branch.
+Runs `sync-verify`, tags the current HEAD and pushes. Also updates the `standalone` branch.
 
 `publish` pushes the tag without force. If origin already has a tag of that name (for example the pure upstream tag, which the initial setup pushed for every upstream release), delete it first: `git push origin :refs/tags/<tag>`.
 
 ## Recovering from a conflict
 
-When the automated sync fails due to a cherry-pick conflict:
+When the automated sync fails on a conflict `sync-resolve` did not settle, or a build `sync-verify` rejected, the run log names the cause above the `WARNING` line for the tag. To resolve it by hand:
 
 ```bash
 git fetch upstream

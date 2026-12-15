@@ -53,10 +53,96 @@ semver_gt() {
   [[ "$higher" == "$1" && "$1" != "$2" ]]
 }
 
+# Fork hooks. A fork may ship two optional executables in scripts/:
+#
+#   sync-resolve  Resolves a fork's known, recurring cherry-pick conflicts.
+#                 Called with the conflicted paths as arguments, in the repo
+#                 root, mid cherry-pick (index stage 2 = the upstream tag,
+#                 stage 3 = the standalone). It writes (or deletes) each path
+#                 and exits 0 only if it resolved ALL of them. The engine
+#                 stages the paths itself. Env: SYNC_TAG, SYNC_UPSTREAM_SHA,
+#                 SYNC_BASE_SHA (the standalone commit being picked).
+#   sync-verify   Checks the fork's invariants on a built working tree before
+#                 the tag is pushed. Runs after every pick, clean or resolved,
+#                 and on manual `publish`. Non-zero exit = do not publish.
+#
+# The engine stays generic; the hooks hold the fork-specific knowledge. A fork
+# without them behaves exactly as before. Each hook is read from a commit, not
+# the working tree: the version that runs ships with the customizations being
+# applied, and it works on a detached upstream checkout that lacks the file.
+HOOK_DIR="scripts"
+
+# Print a temp copy of hook $2 as stored in commit $1, or nothing if absent.
+extract_hook() {
+  local rev="$1" name="$2" f
+  git cat-file -e "$rev:$HOOK_DIR/$name" 2>/dev/null || return 0
+  f=$(mktemp "${TMPDIR:-/tmp}/$name.XXXXXX")
+  git show "$rev:$HOOK_DIR/$name" > "$f"
+  chmod +x "$f"
+  echo "$f"
+}
+
+# Hand a stopped cherry-pick to the fork's sync-resolve. Succeeds only if the
+# resolver claims every conflicted path, nothing is left unmerged, no conflict
+# markers remain, and the pick then commits. Sets RESOLVED_PATHS (one per line).
+try_resolve() {
+  local tag="$1" tag_sha="$2" hook rc=0
+  local -a conflicted
+  RESOLVED_PATHS=""
+  hook=$(extract_hook "$base_sha" sync-resolve)
+  [[ -n "$hook" ]] || return 1
+  local p
+  conflicted=()
+  while IFS= read -r p; do conflicted+=("$p"); done < <(git diff --name-only --diff-filter=U)
+  if (( ${#conflicted[@]} == 0 )); then rm -f "$hook"; return 1; fi
+
+  info "Conflicts in: ${conflicted[*]} — running $HOOK_DIR/sync-resolve"
+  SYNC_TAG="$tag" SYNC_UPSTREAM_SHA="$tag_sha" SYNC_BASE_SHA="$base_sha" \
+    "$hook" "${conflicted[@]}" || rc=$?
+  rm -f "$hook"
+  if (( rc )); then
+    echo "  sync-resolve declined (exit $rc)" >&2
+    return 1
+  fi
+
+  git add -A -- "${conflicted[@]}" || return 1
+  if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
+    echo "  sync-resolve left unmerged paths: $(git diff --name-only --diff-filter=U | tr '\n' ' ')" >&2
+    return 1
+  fi
+  # Markers only. `git diff --check` would also flag whitespace that upstream
+  # itself ships (CRLF files), which is not a resolution problem.
+  if git grep -n --cached -E '^(<<<<<<<|>>>>>>>) ' -- "${conflicted[@]}" >&2; then
+    echo "  sync-resolve left conflict markers" >&2
+    return 1
+  fi
+  GIT_EDITOR=true git cherry-pick --continue || return 1
+  RESOLVED_PATHS=$(printf '%s\n' "${conflicted[@]}")
+}
+
+# Run the sync-verify hook stored in commit $1 against the working tree.
+run_verify() {
+  local hook rc=0
+  hook=$(extract_hook "$1" sync-verify)
+  [[ -n "$hook" ]] || return 0
+  info "Running $HOOK_DIR/sync-verify"
+  "$hook" || rc=$?
+  rm -f "$hook"
+  (( rc == 0 )) || echo "  sync-verify failed (exit $rc)" >&2
+  return $rc
+}
+
+# Tag HEAD and push the tag. A tag whose conflicts sync-resolve settled gets an
+# annotation with an "Auto-resolved: <paths>" line, which release-notes.mjs
+# copies into the release body: that build had no human review.
 do_publish() {
-  local tag="$1"
+  local tag="$1" resolved="${2:-}"
   git tag -d "$tag" 2>/dev/null || true
-  git tag "$tag" || return 1
+  if [[ -n "$resolved" ]]; then
+    git tag -a "$tag" -m "$tag" -m "Auto-resolved: $(echo "$resolved" | paste -sd ' ' -)" || return 1
+  else
+    git tag "$tag" || return 1
+  fi
   git push origin "refs/tags/$tag" || return 1
   info "Pushed tag $tag"
 }
@@ -84,13 +170,23 @@ sync_one_tag() {
   git fetch upstream "$tag_sha" || return 1
   git checkout --detach "$tag_sha" || return 1
 
+  RESOLVED_PATHS=""
   if ! git cherry-pick "$base_sha"; then
-    git cherry-pick --abort || true
-    echo "  CONFLICT cherry-picking standalone onto $tag — skipped" >&2
+    if try_resolve "$tag" "$tag_sha"; then
+      echo "::warning::$tag: sync-resolve auto-resolved conflicts in $(echo "$RESOLVED_PATHS" | paste -sd ' ' -)"
+    else
+      git cherry-pick --abort || true
+      echo "  CONFLICT cherry-picking standalone onto $tag — skipped" >&2
+      return 1
+    fi
+  fi
+
+  if ! run_verify HEAD; then
+    echo "  sync-verify rejected the build of $tag — not published" >&2
     return 1
   fi
 
-  do_publish "$tag" || return 1
+  do_publish "$tag" "$RESOLVED_PATHS" || return 1
 
   BUILT_SHA=$(git rev-parse HEAD) || return 1
 }
@@ -192,6 +288,8 @@ cmd_sync() {
   if (( ${#failed[@]} )); then
     echo "" >&2
     echo "==> ${#failed[@]} tag(s) need manual resolution: ${failed[*]}" >&2
+    echo "    The cause is above each WARNING: a conflict scripts/sync-resolve (if any)" >&2
+    echo "    did not settle, or a build scripts/sync-verify (if any) rejected." >&2
     echo "    For each, resolve the cherry-pick then publish:" >&2
     echo "      git fetch upstream" >&2
     echo "      tag_sha=\$(git ls-remote --tags upstream refs/tags/<tag> | awk '{print \$1}' | head -1)" >&2
@@ -207,6 +305,11 @@ cmd_sync() {
 
 cmd_publish() {
   local tag="${1:?Usage: $0 publish <tag>}"
+  if [[ "${SYNC_SKIP_VERIFY:-}" == 1 ]]; then
+    echo "==> WARNING: SYNC_SKIP_VERIFY=1 — publishing $tag WITHOUT running sync-verify" >&2
+  else
+    run_verify HEAD || die "sync-verify rejected HEAD. Fix the tree, or set SYNC_SKIP_VERIFY=1 to publish anyway."
+  fi
   do_publish "$tag"
   git branch -f "$STANDALONE_BRANCH" HEAD
   git push origin "$STANDALONE_BRANCH" --force-with-lease

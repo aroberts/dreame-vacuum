@@ -55,6 +55,14 @@ function remoteTags(remote) {
   return tags;
 }
 
+// Tags that are annotated: ls-remote lists a peeled `<tag>^{}` line for each.
+function annotatedTags(remote) {
+  return new Set(git('ls-remote', '--tags', remote).split('\n')
+    .map((line) => line.split('\t')[1])
+    .filter((ref) => ref?.endsWith('^{}'))
+    .map((ref) => ref.slice('refs/tags/'.length, -'^{}'.length)));
+}
+
 async function gitea(method, path, body) {
   const url = `/repos/${repo}${path}`;
   let status, text;
@@ -186,10 +194,24 @@ function planFromCommits(releases) {
   return plans;
 }
 
+// sync-upstream.sh annotates a tag whose cherry-pick conflicts scripts/sync-resolve
+// settled with an "Auto-resolved: <paths>" line. No human reviewed that build, so
+// the release says so. Read through the API: a local clone may hold a stale tag.
+async function autoResolvedNotice(tag, originTags, annotated) {
+  if (!annotated.has(tag)) return '';
+  const { message = '' } = await gitea('GET', `/git/tags/${originTags.get(tag)}`);
+  const paths = /^Auto-resolved: (.+)$/m.exec(message)?.[1].trim().split(/\s+/);
+  if (!paths) return '';
+  return `> **Auto-resolved build.** The upstream sync settled cherry-pick conflicts in ${paths.map((p) => `\`${p}\``).join(', ')} with \`scripts/sync-resolve\`. No one reviewed this build by hand.\n\n`;
+}
+
 const releases = await giteaReleases();
 const plans = source === 'commits' ? planFromCommits(releases) : await planFromReleases(releases);
+const originTags = plans.length ? remoteTags('origin') : new Map();
+const annotated = plans.length ? annotatedTags('origin') : new Set();
 
 for (const p of plans) {
+  p.notes = (await autoResolvedNotice(p.tag, originTags, annotated)) + p.notes;
   const existing = releases.get(p.tag);
   // A body this script wrote for an older SHA of the tag is replaced whole.
   const stale = p.replace && existing?.body?.includes('<!-- perpetual-fork:release-notes ');

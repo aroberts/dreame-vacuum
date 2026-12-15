@@ -61,6 +61,10 @@ Do not run the `install` script. It downloads upstream's release zip, `frontend.
 
 7. **HACS validation ignores the `topics` and `issues` checks.** Fork-local, in `.github/workflows/validate.yaml`.
    The GitHub mirror has no topics and has issues disabled. HACS requires both only for its default store listing.
+8. **Sync hooks.** Fork-local, `scripts/sync-resolve` and `scripts/sync-verify`.
+   `sync-resolve` settles the conflicts that upstream releases cause in `const.py`, `manifest.json` and
+   `frontend.py` by reapplying the DVC removal to upstream's file. `sync-verify` fails a build that brings DVC
+   code back. `remote-sync.md` describes both under **Fork hooks**.
 
 ## Considered and not taken
 
@@ -83,9 +87,10 @@ Candidates came from a fork-network survey on 2026-11-09: the 60 most recently p
 - Keep upstream's line endings. `device.py`, `map.py`, `types.py`, `select.py`, `vacuum.py`,
   `dreame/__init__.py`, `const.py` and `hacs.json` are CRLF upstream. Edits to them must stay CRLF, or every
   upstream merge conflicts.
-- After merging a new upstream release, check `custom_components/` for:
-  - a reappearing `frontend.py` (delete it);
-  - an import of `frontend` in `__init__.py`, `config_flow.py` or `coordinator.py`;
-  - new outbound hostnames, `eval`/`exec`, `requests.post`, or base64-encoded URLs;
-  - `zip_release` returning to `hacs.json`.
+- `scripts/sync-verify` checks each build for a reappearing `frontend.py`, a `frontend` import, the DVC
+  constants, `api.tasshack.com`, the `lovelace` dependency and `zip_release`. After a new upstream release,
+  still check `custom_components/` by hand for new outbound hostnames, `eval`/`exec`, `requests.post`, or
+  base64-encoded URLs.
+- A change to the DVC removal in `const.py` or `manifest.json` needs the matching change in
+  `scripts/sync-resolve`. Otherwise the resolver declines, and the next conflict there goes to a human.
 - Drop a change from this list when upstream ships an equivalent.
