@@ -1,0 +1,50 @@
+#!/usr/bin/env -S python3 -I
+"""Check this fork's invariants on a built tree, for scripts/sync-upstream.sh.
+
+The engine runs this in the repo root after each cherry-pick onto an upstream tag,
+clean or auto-resolved, and before a manual `publish`. A clean merge can bring the
+DVC loader back without any conflict, so the checks look at the result, not the
+diff. See FORK.md, "DVC removal".
+
+Exit 0 if every check passes.
+"""
+
+import json
+import pathlib
+import re
+import sys
+
+PKG = pathlib.Path("custom_components/dreame_vacuum")
+problems = []
+
+
+def check(ok, message):
+    if not ok:
+        problems.append(message)
+
+
+check(not (PKG / "frontend.py").exists(), "frontend.py exists")
+
+const = (PKG / "const.py").read_text(encoding="utf-8")
+for name in ("FRONTEND", "DVC", "CONF_DVC_KEY"):
+    check(not re.search(rf"^{name}\s*[:=]", const, re.M), f"const.py defines {name}")
+
+for py in sorted(PKG.rglob("*.py")):
+    source = py.read_text(encoding="utf-8")
+    check(not re.search(r"from\s+\.+frontend\b|import_module\([^)]*frontend", source), f"{py} imports frontend")
+    check("api.tasshack.com" not in source, f"{py} references api.tasshack.com")
+    try:
+        compile(source, str(py), "exec")
+    except SyntaxError as e:
+        problems.append(f"{py} does not compile: {e}")
+
+manifest = json.loads((PKG / "manifest.json").read_text(encoding="utf-8"))
+check("lovelace" not in manifest.get("after_dependencies", []), "manifest.json depends on lovelace")
+
+hacs = json.loads(pathlib.Path("hacs.json").read_text(encoding="utf-8"))
+check("zip_release" not in hacs and "filename" not in hacs, "hacs.json installs from the release zip")
+
+for p in problems:
+    print(f"sync-verify: {p}", file=sys.stderr)
+print(f"sync-verify: {'FAILED' if problems else 'all checks passed'}")
+sys.exit(1 if problems else 0)

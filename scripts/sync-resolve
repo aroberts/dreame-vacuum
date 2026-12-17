@@ -1,0 +1,128 @@
+#!/usr/bin/env -S python3 -I
+"""Resolve this fork's recurring cherry-pick conflicts for scripts/sync-upstream.sh.
+
+The engine calls this mid cherry-pick with the conflicted paths as arguments. Index
+stage 2 holds the upstream tag's version of each path. Each handled path is rebuilt
+from that version by re-applying the fork's change as a transformation, so the
+result does not depend on diff context. The transformations work on bytes, because
+upstream ships files with mixed CRLF and LF line endings.
+
+A transformation is trusted only if it reproduces the fork's own change to that
+file: transform(file at SYNC_BASE_SHA^) must equal the file at SYNC_BASE_SHA. If the
+fork's change to a file grows beyond what its transformation knows, the check
+fails and the conflict goes to a human.
+
+Exit 0 only if every path was resolved. The engine stages the paths.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+PKG = "custom_components/dreame_vacuum"
+
+
+class Unresolvable(Exception):
+    pass
+
+
+def git_show(spec):
+    r = subprocess.run(["git", "show", spec], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def drop_dvc_constants(data):
+    """Remove CONF_DVC_KEY and the FRONTEND and DVC blobs from const.py."""
+    lines = data.splitlines(keepends=True)
+    out, removed, i = [], set(), 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith(b"CONF_DVC_KEY:"):
+            removed.add("CONF_DVC_KEY")
+            i += 1
+            continue
+        m = re.match(rb"(FRONTEND|DVC): Final = \($", line.rstrip(b"\r\n"))
+        if m:
+            j = i + 1
+            while j < len(lines) and not lines[j].startswith(b")"):
+                j += 1
+            if j == len(lines):
+                raise Unresolvable(f"{m.group(1).decode()} block in const.py has no closing parenthesis")
+            j += 1
+            if j < len(lines) and not lines[j].strip():
+                j += 1  # the blank line that separated the block from the next one
+            removed.add(m.group(1).decode())
+            i = j
+            continue
+        out.append(line)
+        i += 1
+    expected = {"CONF_DVC_KEY", "FRONTEND", "DVC"}
+    if removed != expected:
+        raise Unresolvable(f"const.py: expected to remove {sorted(expected)}, found {sorted(removed)}")
+    return b"".join(out)
+
+
+def drop_lovelace_dependency(data):
+    """Remove the after_dependencies entry that exists only for the DVC card."""
+    new, n = re.subn(rb'^[ \t]*"after_dependencies":[ \t]*\[\s*"lovelace"\s*\],[ \t]*\r?\n', b"", data, flags=re.M)
+    if n != 1:
+        raise Unresolvable(f'manifest.json: expected one after_dependencies ["lovelace"] block, found {n}')
+    try:
+        json.loads(new)
+    except ValueError as e:
+        raise Unresolvable(f"manifest.json no longer parses: {e}")
+    return new
+
+
+# path -> transformation. None means the fork deletes the file.
+HANDLERS = {
+    f"{PKG}/const.py": drop_dvc_constants,
+    f"{PKG}/manifest.json": drop_lovelace_dependency,
+    f"{PKG}/frontend.py": None,
+}
+
+
+def resolve(path, base):
+    if path not in HANDLERS:
+        raise Unresolvable("no handler")
+    transform = HANDLERS[path]
+
+    fork_before, fork_after = git_show(f"{base}^:{path}"), git_show(f"{base}:{path}")
+    if transform is None:
+        if fork_before is None or fork_after is not None:
+            raise Unresolvable("the fork no longer deletes this file")
+        if os.path.lexists(path):
+            os.remove(path)
+        return
+    if fork_before is None or fork_after is None:
+        raise Unresolvable("the fork no longer modifies this file")
+    if transform(fork_before) != fork_after:
+        raise Unresolvable("the transformation no longer reproduces the fork's change; update scripts/sync-resolve")
+
+    upstream = git_show(f":2:{path}")
+    if upstream is None:
+        raise Unresolvable("upstream deleted or renamed it")
+    with open(path, "wb") as f:
+        f.write(transform(upstream))
+
+
+def main(paths):
+    base = os.environ.get("SYNC_BASE_SHA")
+    if not base or not paths:
+        print("sync-resolve: needs SYNC_BASE_SHA and at least one path", file=sys.stderr)
+        return 2
+    failed = False
+    for path in paths:
+        try:
+            resolve(path, base)
+            print(f"sync-resolve: resolved {path}")
+        except Unresolvable as e:
+            print(f"sync-resolve: cannot resolve {path}: {e}", file=sys.stderr)
+            failed = True
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
