@@ -1,6 +1,9 @@
 {
   "domain": "dreame_vacuum",
   "name": "Dreame Vacuum",
+  "categories": [
+    "appliances_cleaning.cleaning"
+  ],
   "codeowners": [
     "@tasshack"
   ],
@@ -18,5 +21,5 @@
     "mini-racer",
     "paho-mqtt"
   ],
-  "version": "v2.0.3"
+  "version": "v2.0.5"
 }

@@ -72,6 +72,9 @@ from .types import (
     DreameVacuumWashingMode,
     DreameVacuumWaterTemperature,
     DreameVacuumAutoLDSCoverage,
+    DreameVacuumObstacleCrossing,
+    DreameVacuumStreamingVoicePrompt,
+    DreameVacuumStainRecognition,
     DreameVacuumDrainageStatus,
     DreameVacuumLowWaterWarning,
     DreameVacuumTaskType,
@@ -87,6 +90,7 @@ from .types import (
     DreameVacuumShortcutTaskType,
     DreameVacuumDeviceCapability,
     CleaningHistory,
+    CleaningProgressInfo,
     DirtyData,
     RobotType,
     MapData,
@@ -177,6 +181,9 @@ from .const import (
     STATION_DRAINAGE_STATUS_TO_NAME,
     DUST_BAG_DRYING_STATUS_TO_NAME,
     AUTO_LDS_COVERAGE_TO_NAME,
+    OBSTACLE_CROSSING_TO_NAME,
+    STREAMING_VOICE_PROMPT_TO_NAME,
+    STAIN_RECOGNITION_TO_NAME,
     ERROR_CODE_TO_IMAGE_INDEX,
     ERROR_CODE_GEN5_TO_IMAGE_INDEX,
     CLEANING_MODE_MOPPING_AFTER_SWEEPING,
@@ -381,7 +388,7 @@ class DreameVacuumDevice:
         self._remote_control: bool = False
         self._dirty_data: dict[DreameVacuumProperty, DirtyData] = {}
         self._dirty_auto_switch_data: dict[DreameVacuumAutoSwitchProperty, DirtyData] = {}
-        self._dirty_ai_data: dict[DreameVacuumStrAIProperty | DreameVacuumAIProperty, Any] = None
+        self._dirty_ai_data: dict[DreameVacuumStrAIProperty | DreameVacuumAIProperty, DirtyData] = {}
         self._push_time: dict[int, float] = {}
         self._discard_timeout = 5
         self._restore_timeout = 15
@@ -501,11 +508,10 @@ class DreameVacuumDevice:
             self._keep_alive_changed,
             DreameVacuumProperty.KEEP_ALIVE,
         )
-        ## TODO
-        # self.listen(
-        #    self._cleaning_progress_info_changed,
-        #    DreameVacuumProperty.CLEANING_PROGRESS_INFO,
-        # )
+        self.listen(
+            self._cleaning_progress_info_changed,
+            DreameVacuumProperty.CLEANING_PROGRESS_INFO,
+        )
 
         self._protocol = DreameVacuumProtocol(
             self.host,
@@ -605,21 +611,19 @@ class DreameVacuumDevice:
                 continue
             if prop["code"] == 0 and "value" in prop:
                 value = prop["value"]
-                if did in self._dirty_data:
-                    if (
-                        self._dirty_data[did].value != value
-                        and time.time() - self._dirty_data[did].update_time < self._discard_timeout
-                    ):
+                dirty = self._dirty_data.get(did)
+                if dirty is not None:
+                    if dirty.value != value and time.time() - dirty.update_time < self._discard_timeout:
                         _LOGGER.info(
                             "Property %s Value Discarded: %s <- %s",
                             DreameVacuumProperty(did).name,
-                            self._dirty_data[did].value,
+                            dirty.value,
                             value,
                         )
-
-                        del self._dirty_data[did]
+                        dirty.previous_value = value
                         continue
-                    del self._dirty_data[did]
+                    if self._dirty_data.get(did) is dirty:
+                        del self._dirty_data[did]
 
                 current_value = self.data.get(did)
                 if current_value != value:
@@ -640,6 +644,8 @@ class DreameVacuumDevice:
                         or did == DreameVacuumProperty.MAP_LIST.value
                         or did == DreameVacuumProperty.RECOVERY_MAP_LIST.value
                         or did == DreameVacuumProperty.SERIAL_NUMBER.value
+                        or did == DreameVacuumProperty.MATTER_QR_CODE.value
+                        or did == DreameVacuumProperty.CLEANING_PROGRESS_INFO.value
                     )
                     if not custom_property:
                         if current_value is not None:
@@ -662,6 +668,12 @@ class DreameVacuumDevice:
                                 callback(current_value)
                             else:
                                 callbacks.append([callback, current_value])
+                elif (
+                    (did == DreameVacuumProperty.AUTO_SWITCH_SETTINGS.value and self._dirty_auto_switch_data)
+                    or (did == DreameVacuumProperty.AI_OBSTACLE_DETECTION.value and self._dirty_ai_data)
+                ) and did in self._property_update_callback:
+                    for callback in self._property_update_callback[did]:
+                        callbacks.append([callback, current_value])
             else:
                 _LOGGER.debug("Property %s Not Available", DreameVacuumProperty(did).name)
 
@@ -776,6 +788,15 @@ class DreameVacuumDevice:
             if not self.capability.wider_corner_coverage_frequency:
                 self.status.wider_corner_coverage_list = {}
 
+            if not self.capability.intelligent_obstacle_crossing:
+                self.status.obstacle_crossing_list = {}
+
+            if not self.capability.quiet_streaming_voice_prompt:
+                self.status.streaming_voice_prompt_list = {}
+
+            if not self.capability.stain_recognition:
+                self.status.stain_recognition_list = {}
+
             self.status.segment_cleaning_mode_list = {v: k for k, v in CLEANING_MODE_CODE_TO_NAME.items()}
             if CLEANING_MODE_MOPPING_AFTER_SWEEPING in self.status.segment_cleaning_mode_list:
                 self.status.segment_cleaning_mode_list.pop(CLEANING_MODE_MOPPING_AFTER_SWEEPING)
@@ -841,21 +862,30 @@ class DreameVacuumDevice:
 
         property_list = []
         bulk_list = []
+
+        if not properties:
+            return False
+
         for prop in properties:
-            # CLEANING_PROGRESS_INFO is too large to request, pushed values are still handled
             if (
                 prop in self.property_mapping
                 and prop not in UNUSED_PROPERTIES
-                and prop is not DreameVacuumProperty.CLEANING_PROGRESS_INFO
+                and prop
+                is not DreameVacuumProperty.CLEANING_PROGRESS_INFO  # CLEANING_PROGRESS_INFO is too large to request in a bulk
             ):
                 mapping = self.property_mapping[prop]
                 # Do not include properties that are not exists on the device
-                if "aiid" not in mapping and (not self._ready or prop.value in self.data):
+                if "aiid" not in mapping and (
+                    not self._ready or prop.value in self.data or prop is DreameVacuumProperty.KEEP_ALIVE
+                ):
                     item = {"did": str(prop.value), **mapping}
                     if prop in BULK_PROPERTIES:
                         bulk_list.append(item)
                     else:
                         property_list.append(item)
+
+        if not property_list and not bulk_list and DreameVacuumProperty.CLEANING_PROGRESS_INFO not in properties:
+            return False
 
         local = self._protocol.device is not None and not (self._protocol.prefer_cloud and self._protocol.device_cloud)
         max_properties = 15
@@ -880,6 +910,21 @@ class DreameVacuumDevice:
             if result is None:
                 raise DeviceException(key="device_unavailable") from None
             results.extend(result)
+
+        if DreameVacuumProperty.CLEANING_PROGRESS_INFO in properties and (
+            not self._ready or DreameVacuumProperty.CLEANING_PROGRESS_INFO.value in self.data
+        ):
+            result = self._protocol.get_properties(
+                [
+                    {
+                        "did": str(DreameVacuumProperty.CLEANING_PROGRESS_INFO.value),
+                        **self.property_mapping[DreameVacuumProperty.CLEANING_PROGRESS_INFO],
+                    }
+                ],
+                timeout=10,
+            )
+            if result is not None:
+                results.extend(result)
 
         if self._push_time:
             results = [
@@ -1044,7 +1089,20 @@ class DreameVacuumDevice:
             self._keep_alive_timer.start(25, self._keep_alive_task)
 
     def _cleaning_progress_info_changed(self, previous_cleaning_progress_info: Any = None) -> None:
-        _LOGGER.debug(self.get_property(DreameVacuumProperty.CLEANING_PROGRESS_INFO))
+        value = self.get_property(DreameVacuumProperty.CLEANING_PROGRESS_INFO)
+        if value is not None:
+            try:
+                self.status.cleaning_progress_info = CleaningProgressInfo(value)
+                _LOGGER.info(
+                    "Property CLEANING_PROGRESS_INFO %s: %s",
+                    "Changed" if previous_cleaning_progress_info is not None else "Added",
+                    self.status.cleaning_progress_info.as_dict() if self.status.cleaning_progress_info else "",
+                )
+            except Exception as ex:
+                _LOGGER.warning("Failed to parse CLEANING_PROGRESS_INFO: %s", ex)
+                self.status.cleaning_progress_info = None
+        else:
+            self.status.cleaning_progress_info = None
 
     def _cleaning_mode_changed(self, previous_cleaning_mode: Any = None) -> None:
         value = self.get_property(DreameVacuumProperty.CLEANING_MODE)
@@ -1360,23 +1418,7 @@ class DreameVacuumDevice:
                     DreameVacuumProperty.CRUISE_SCHEDULE,
                 ]
 
-                properties.extend(CONSUMABLE_PROPERTIES)
-
-                if not self.capability.disable_sensor_cleaning:
-                    properties.extend(
-                        [
-                            DreameVacuumProperty.SENSOR_DIRTY_LEFT,
-                            DreameVacuumProperty.SENSOR_DIRTY_TIME_LEFT,
-                        ]
-                    )
-
-                if not self.capability.disable_mop_consumable:
-                    properties.extend(
-                        [
-                            DreameVacuumProperty.MOP_PAD_LEFT,
-                            DreameVacuumProperty.MOP_PAD_TIME_LEFT,
-                        ]
-                    )
+                properties.extend(self._get_consumable_properties())
 
                 if self._map_manager is not None:
                     properties.extend(
@@ -1550,20 +1592,19 @@ class DreameVacuumDevice:
             for prop in DreameVacuumStrAIProperty:
                 if prop.value in settings:
                     value = settings[prop.value]
-                    if prop.name in self._dirty_ai_data:
-                        if (
-                            self._dirty_ai_data[prop.name].value != value
-                            and time.time() - self._dirty_ai_data[prop.name].update_time < self._discard_timeout
-                        ):
+                    dirty = self._dirty_ai_data.get(prop.name)
+                    if dirty is not None:
+                        if dirty.value != value and time.time() - dirty.update_time < self._discard_timeout:
                             _LOGGER.info(
                                 "AI Property %s Value Discarded: %s <- %s",
                                 prop.name,
-                                self._dirty_ai_data[prop.name].value,
+                                dirty.value,
                                 value,
                             )
-                            del self._dirty_ai_data[prop.name]
+                            dirty.previous_value = value
                             continue
-                        del self._dirty_ai_data[prop.name]
+                        if self._dirty_ai_data.get(prop.name) is dirty:
+                            del self._dirty_ai_data[prop.name]
 
                     current_value = self.ai_data.get(prop.name)
                     if current_value != value:
@@ -1590,20 +1631,19 @@ class DreameVacuumDevice:
             for prop in DreameVacuumAIProperty:
                 bit = int(prop.value)
                 value = (ai_value & bit) == bit
-                if prop.name in self._dirty_ai_data:
-                    if (
-                        self._dirty_ai_data[prop.name].value != value
-                        and time.time() - self._dirty_ai_data[prop.name].update_time < self._discard_timeout
-                    ):
+                dirty = self._dirty_ai_data.get(prop.name)
+                if dirty is not None:
+                    if dirty.value != value and time.time() - dirty.update_time < self._discard_timeout:
                         _LOGGER.info(
                             "AI Property %s Value Discarded: %s <- %s",
                             prop.name,
-                            self._dirty_ai_data[prop.name].value,
+                            dirty.value,
                             value,
                         )
-                        del self._dirty_ai_data[prop.name]
+                        dirty.previous_value = value
                         continue
-                    del self._dirty_ai_data[prop.name]
+                    if self._dirty_ai_data.get(prop.name) is dirty:
+                        del self._dirty_ai_data[prop.name]
 
                 current_value = self.ai_data.get(prop.name)
                 if current_value != value:
@@ -1656,21 +1696,19 @@ class DreameVacuumDevice:
                     if prop.value in settings_dict:
                         value = settings_dict[prop.value]
 
-                        if prop.name in self._dirty_auto_switch_data:
-                            if (
-                                self._dirty_auto_switch_data[prop.name].value != value
-                                and time.time() - self._dirty_auto_switch_data[prop.name].update_time
-                                < self._discard_timeout
-                            ):
+                        dirty = self._dirty_auto_switch_data.get(prop.name)
+                        if dirty is not None:
+                            if dirty.value != value and time.time() - dirty.update_time < self._discard_timeout:
                                 _LOGGER.info(
                                     "Property %s Value Discarded: %s <- %s",
                                     prop.name,
-                                    self._dirty_auto_switch_data[prop.name].value,
+                                    dirty.value,
                                     value,
                                 )
-                                del self._dirty_auto_switch_data[prop.name]
+                                dirty.previous_value = value
                                 continue
-                            del self._dirty_auto_switch_data[prop.name]
+                            if self._dirty_auto_switch_data.get(prop.name) is dirty:
+                                del self._dirty_auto_switch_data[prop.name]
 
                         current_value = self.auto_switch_data.get(prop.name)
                         if current_value != value:
@@ -2519,13 +2557,6 @@ class DreameVacuumDevice:
             self._dirty_auto_switch_data = {}
             self._dirty_ai_data = {}
             self._request_properties()
-            if (
-                not self._ready
-                and self.device_connected
-                and self.capability.dock_status
-                and self.get_property(DreameVacuumProperty.KEEP_ALIVE) is None
-            ):
-                self._request_properties([DreameVacuumProperty.KEEP_ALIVE])
 
             self._last_update_failed = None
 
@@ -2570,6 +2601,12 @@ class DreameVacuumDevice:
 
             if not self._ready:
                 self._ready = True
+                if (
+                    self.device_connected
+                    and self.capability.dock_status
+                    and DreameVacuumProperty.KEEP_ALIVE.value not in self.data
+                ):
+                    self._request_properties([DreameVacuumProperty.KEEP_ALIVE])
             else:
                 self._property_changed(False)
 
@@ -2879,6 +2916,15 @@ class DreameVacuumDevice:
                 val = get_int_value(DreameVacuumCleanGenius, val, self.status.cleangenius_list)
             elif prop is DreameVacuumProperty.AUTO_LDS_COVERAGE:
                 val = get_int_value(DreameVacuumAutoLDSCoverage, val, self.status.auto_lds_coverage_list)
+            elif prop is DreameVacuumProperty.OBSTACLE_CROSSING and self.capability.intelligent_obstacle_crossing:
+                val = get_int_value(DreameVacuumObstacleCrossing, val, self.status.obstacle_crossing_list)
+            elif (
+                prop is DreameVacuumAutoSwitchProperty.STREAMING_VOICE_PROMPT
+                and self.capability.quiet_streaming_voice_prompt
+            ):
+                val = get_int_value(DreameVacuumStreamingVoicePrompt, val, self.status.streaming_voice_prompt_list)
+            elif prop is DreameVacuumProperty.STAIN_RECOGNITION and self.capability.stain_recognition:
+                val = get_int_value(DreameVacuumStainRecognition, val, self.status.stain_recognition_list)
             elif prop == DreameVacuumProperty.BATTERY_CHARGE_LEVEL:
                 if val in ["80%", "90%", "100%"]:
                     val = int(val[:-1])
@@ -3018,8 +3064,13 @@ class DreameVacuumDevice:
         self.schedule_update(10)
         current_value = self._update_property(prop, value, False)
         if current_value is not None:
+            previous_dirty = None
+            dirty = None
             if prop not in DISCARDED_PROPERTIES:
-                self._dirty_data[prop.value] = DirtyData(value, current_value, time.time())
+                previous_dirty = self._dirty_data.get(prop.value)
+                previous_value = previous_dirty.previous_value if previous_dirty is not None else current_value
+                dirty = DirtyData(value, previous_value, time.time())
+                self._dirty_data[prop.value] = dirty
 
             self._last_change = time.time()
             self._last_settings_request = 0
@@ -3035,23 +3086,34 @@ class DreameVacuumDevice:
                             current_value,
                             value,
                         )
-                        self._update_property(prop, current_value)
-                    if prop.value in self._dirty_data:
-                        del self._dirty_data[prop.value]
+                    if dirty is None or self._dirty_data.get(prop.value) is dirty:
+                        if prop != DreameVacuumProperty.KEEP_ALIVE:
+                            self._update_property(prop, current_value)
+                        if dirty is not None:
+                            if previous_dirty is not None:
+                                previous_dirty.previous_value = dirty.previous_value
+                                self._dirty_data[prop.value] = previous_dirty
+                            else:
+                                del self._dirty_data[prop.value]
 
                     self.schedule_update(2)
                     return False
                 else:
                     _LOGGER.info("Update Property: %s: %s -> %s", prop.name, current_value, value)
-                    if prop.value in self._dirty_data:
-                        self._dirty_data[prop.value].update_time = time.time()
+                    if dirty is not None and self._dirty_data.get(prop.value) is dirty:
+                        dirty.update_time = time.time()
 
                     self.schedule_update(3)
                     return True
             except Exception as ex:
-                self._update_property(prop, current_value)
-                if prop.value in self._dirty_data:
-                    del self._dirty_data[prop.value]
+                if dirty is None or self._dirty_data.get(prop.value) is dirty:
+                    self._update_property(prop, current_value)
+                    if dirty is not None:
+                        if previous_dirty is not None:
+                            previous_dirty.previous_value = dirty.previous_value
+                            self._dirty_data[prop.value] = previous_dirty
+                        else:
+                            del self._dirty_data[prop.value]
                 self.schedule_update(1)
                 raise DeviceException(key="property_not_updated", parameter=prop.name, value=ex) from None
 
@@ -3066,6 +3128,9 @@ class DreameVacuumDevice:
         self.schedule_update(10)
         values = []
         current_value = {}
+        changed_props = []
+        previous_dirty = {}
+        dirty_entries = {}
         for prop, value in properties.items():
             # if isinstance(prop, DreameVacuumAutoSwitchProperty):
             #    return self.set_auto_switch_property(prop, value)
@@ -3075,6 +3140,7 @@ class DreameVacuumDevice:
             if prop in self.property_mapping:
                 current_value[prop] = self.get_property(prop)
                 if current_value[prop] != value:
+                    changed_props.append(prop)
                     self.data[prop.value] = value
                     if prop.value in self._property_update_callback:
                         for callback in self._property_update_callback[prop.value]:
@@ -3084,7 +3150,12 @@ class DreameVacuumDevice:
                         current_value[prop] = value
 
                     if prop not in DISCARDED_PROPERTIES:
-                        self._dirty_data[prop.value] = DirtyData(value, current_value[prop], time.time())
+                        prev_dirty = self._dirty_data.get(prop.value)
+                        previous_dirty[prop] = prev_dirty
+                        prev_value = prev_dirty.previous_value if prev_dirty is not None else current_value[prop]
+                        dirty = DirtyData(value, prev_value, time.time())
+                        dirty_entries[prop] = dirty
+                        self._dirty_data[prop.value] = dirty
 
                     self._last_change = time.time()
                     self._last_settings_request = 0
@@ -3099,36 +3170,50 @@ class DreameVacuumDevice:
                 result = self._protocol.set_properties(values)
 
                 if result is None or result[0]["code"] != 0:
-                    for prop, value in properties.items():
-                        if prop in self.property_mapping and current_value[prop] != value:
-                            _LOGGER.error(
-                                "Property not updated: %s: %s -> %s",
-                                prop.name,
-                                current_value[prop],
-                                value,
-                            )
+                    for prop in changed_props:
+                        value = properties[prop]
+                        _LOGGER.error(
+                            "Property not updated: %s: %s -> %s",
+                            prop.name,
+                            current_value[prop],
+                            value,
+                        )
+                        dirty = dirty_entries.get(prop)
+                        if dirty is None or self._dirty_data.get(prop.value) is dirty:
                             self._update_property(prop, current_value[prop])
-                            if prop.value in self._dirty_data:
-                                del self._dirty_data[prop.value]
+                            if dirty is not None:
+                                prev_dirty = previous_dirty.get(prop)
+                                if prev_dirty is not None:
+                                    prev_dirty.previous_value = dirty.previous_value
+                                    self._dirty_data[prop.value] = prev_dirty
+                                else:
+                                    del self._dirty_data[prop.value]
 
                     self._property_changed(False)
                     self.schedule_update(2)
                     return False
                 else:
-                    for prop, value in properties.items():
-                        if prop in self.property_mapping and current_value[prop] != value:
-                            _LOGGER.info("Update Property: %s: %s -> %s", prop.name, current_value[prop], value)
-                            if prop.value in self._dirty_data:
-                                self._dirty_data[prop.value].update_time = time.time()
+                    for prop in changed_props:
+                        value = properties[prop]
+                        _LOGGER.info("Update Property: %s: %s -> %s", prop.name, current_value[prop], value)
+                        dirty = dirty_entries.get(prop)
+                        if dirty is not None and self._dirty_data.get(prop.value) is dirty:
+                            dirty.update_time = time.time()
 
                     self.schedule_update(3)
                     return True
             except Exception as ex:
-                for prop, value in properties.items():
-                    if prop in self.property_mapping:
+                for prop in changed_props:
+                    dirty = dirty_entries.get(prop)
+                    if dirty is None or self._dirty_data.get(prop.value) is dirty:
                         self._update_property(prop, current_value[prop])
-                        if prop.value in self._dirty_data:
-                            del self._dirty_data[prop.value]
+                        if dirty is not None:
+                            prev_dirty = previous_dirty.get(prop)
+                            if prev_dirty is not None:
+                                prev_dirty.previous_value = dirty.previous_value
+                                self._dirty_data[prop.value] = prev_dirty
+                            else:
+                                del self._dirty_data[prop.value]
 
                 self.schedule_update(1)
                 raise DeviceException(key="property_not_updated", parameter=properties, value=ex) from None
@@ -3466,6 +3551,13 @@ class DreameVacuumDevice:
                         )
                     )
 
+                if (
+                    not render_map_data.cleaning_map
+                    and not render_map_data.clean_log
+                    and self.status.cleaning_progress_info is not None
+                ):
+                    render_map_data.cleaning_progress_info = copy.deepcopy(self.status.cleaning_progress_info)
+
             if render_map_data.segments:
                 for segment in render_map_data.segments.values():
                     segment.calculate_coords(render_map_data.dimensions)
@@ -3554,6 +3646,62 @@ class DreameVacuumDevice:
                 self._map_manager.set_update_interval(self._map_update_interval)
                 self._map_manager.schedule_update(0.01)
 
+    def _get_consumable_properties(self) -> list[DreameVacuumProperty]:
+        properties = CONSUMABLE_PROPERTIES.copy()
+        capability = self.capability
+        if not capability.disable_mop_consumable:
+            properties.extend([DreameVacuumProperty.MOP_PAD_LEFT, DreameVacuumProperty.MOP_PAD_TIME_LEFT])
+        if not capability.disable_sensor_cleaning:
+            properties.extend([DreameVacuumProperty.SENSOR_DIRTY_LEFT, DreameVacuumProperty.SENSOR_DIRTY_TIME_LEFT])
+        if capability.detergent:
+            properties.extend([DreameVacuumProperty.DETERGENT_LEFT, DreameVacuumProperty.DETERGENT_TIME_LEFT])
+        if capability.squeegee:
+            properties.extend([DreameVacuumProperty.SQUEEGEE_LEFT, DreameVacuumProperty.SQUEEGEE_TIME_LEFT])
+        if capability.onboard_dirty_water_tank:
+            properties.extend(
+                [
+                    DreameVacuumProperty.ONBOARD_DIRTY_WATER_TANK_LEFT,
+                    DreameVacuumProperty.ONBOARD_DIRTY_WATER_TANK_TIME_LEFT,
+                ]
+            )
+        if capability.deodorizer:
+            properties.extend([DreameVacuumProperty.DEODORIZER_LEFT, DreameVacuumProperty.DEODORIZER_TIME_LEFT])
+        if capability.wheel:
+            properties.extend([DreameVacuumProperty.WHEEL_DIRTY_LEFT, DreameVacuumProperty.WHEEL_DIRTY_TIME_LEFT])
+        if capability.scale_inhibitor:
+            properties.extend(
+                [DreameVacuumProperty.SCALE_INHIBITOR_LEFT, DreameVacuumProperty.SCALE_INHIBITOR_TIME_LEFT]
+            )
+        if capability.fluffing_roller:
+            properties.extend(
+                [
+                    DreameVacuumProperty.FLUFFING_ROLLER_DIRTY_LEFT,
+                    DreameVacuumProperty.FLUFFING_ROLLER_DIRTY_TIME_LEFT,
+                ]
+            )
+        if capability.roller_mop_filter:
+            properties.extend(
+                [
+                    DreameVacuumProperty.ROLLER_MOP_FILTER_DIRTY_LEFT,
+                    DreameVacuumProperty.ROLLER_MOP_FILTER_DIRTY_TIME_LEFT,
+                ]
+            )
+        if capability.water_outlet_filter:
+            properties.extend(
+                [
+                    DreameVacuumProperty.WATER_OUTLET_FILTER_DIRTY_LEFT,
+                    DreameVacuumProperty.WATER_OUTLET_FILTER_DIRTY_TIME_LEFT,
+                ]
+            )
+        if capability.washboard_cleaning:
+            properties.extend(
+                [
+                    DreameVacuumProperty.WASHBOARD_CLEANING_LEFT,
+                    DreameVacuumProperty.WASHBOARD_CLEANING_TIME_LEFT,
+                ]
+            )
+        return properties
+
     def update(self, force_request_properties=False) -> None:
         """Get properties from the device."""
         _LOGGER.debug("Device update: %s", self._update_interval)
@@ -3579,38 +3727,14 @@ class DreameVacuumDevice:
             properties.extend([DreameVacuumProperty.CLEANED_AREA, DreameVacuumProperty.CLEANING_TIME])
 
         if self._consumable_change:
-            # Consumable properties
-            properties.extend(CONSUMABLE_PROPERTIES)
-
-            if not self.capability.disable_mop_consumable:
-                properties.extend(
-                    [
-                        DreameVacuumProperty.MOP_PAD_LEFT,
-                        DreameVacuumProperty.MOP_PAD_TIME_LEFT,
-                    ]
-                )
-
-            if not self.capability.disable_sensor_cleaning:
-                properties.extend(
-                    [
-                        DreameVacuumProperty.SENSOR_DIRTY_LEFT,
-                        DreameVacuumProperty.SENSOR_DIRTY_TIME_LEFT,
-                    ]
-                )
+            consumable_properties = self._get_consumable_properties()
+            properties.extend(consumable_properties)
 
         if now - self._last_settings_request > 9.5:
             self._last_settings_request = now
 
-            if not self._consumable_change and self.status.washing:
-                properties.extend(CONSUMABLE_PROPERTIES)
-
-                if not self.capability.disable_mop_consumable:
-                    properties.extend(
-                        [
-                            DreameVacuumProperty.MOP_PAD_LEFT,
-                            DreameVacuumProperty.MOP_PAD_TIME_LEFT,
-                        ]
-                    )
+            if not self._consumable_change and self.status.washing and not self.capability.disable_mop_consumable:
+                properties.extend([DreameVacuumProperty.MOP_PAD_LEFT, DreameVacuumProperty.MOP_PAD_TIME_LEFT])
 
             properties.extend(READ_WRITE_PROPERTIES)
 
@@ -3618,42 +3742,95 @@ class DreameVacuumDevice:
             properties.extend([DreameVacuumProperty.MAP_LIST, DreameVacuumProperty.RECOVERY_MAP_LIST])
             self._last_map_list_request = time.time()
 
-        if self.status.active:
+        active = bool(
+            self.status.active
+            or self.status.started
+            or self.status.paused
+            or self.status.washing
+            or self.status.washing_paused
+            or self.status.drying
+            or self.status.drying_dust_bag
+            or self.status.returning
+            or self.status.returning_paused
+            or self.status.returning_to_wash
+            or self.status.returning_to_wash_paused
+            or self.status.auto_emptying
+            or self.status.returning_to_empty
+            or self.status.returning_to_empty_paused
+            or self.status.draining
+            or self.status.self_repairing
+            or self.status.station_cleaning
+        )
+        if active:
             self._last_active = now
 
-        if (
-            self._protocol.dreame_cloud
-            and self.device_connected
-            and self.cloud_connected
-            and (self.status.active or now - self._last_active <= 60)
-            and not force_request_properties
-            and not self.status.map_backup_status
-            and not self.status.map_recovery_status
-            and not self._consumable_change
-            and not self.status.sleeping
-            and (
-                self.status.running
-                or self.status.started
-                or self.status.washing
-                or self.status.returning
-                or self.status.returning_to_wash
-                or self.status.auto_emptying
-                or self.status.returning_to_empty
-            )
-        ):
-            force_request_properties = True
-            properties = [
-                DreameVacuumProperty.CHARGING_STATUS,
-                DreameVacuumProperty.SELF_WASH_BASE_STATUS,
-                DreameVacuumProperty.AUTO_EMPTY_STATUS,
-                DreameVacuumProperty.DUST_BAG_DRYING_STATUS,
-                DreameVacuumProperty.STATE,
-                DreameVacuumProperty.STATUS,
-                DreameVacuumProperty.TASK_STATUS,
-                DreameVacuumProperty.TASK_TYPE,
-                DreameVacuumProperty.ERROR,
-                DreameVacuumProperty.FAULTS,
-            ]
+        if self._protocol.dreame_cloud and self.device_connected and not force_request_properties:
+            forced_properties = []
+            recently_active = active or (not self.status.sleeping and now - self._last_active <= 60)
+            
+            if (
+                self.status.map_backup_status
+                and self.status.map_backup_status > DreameVacuumMapBackupStatus.IDLE.value
+            ):
+                forced_properties.append(DreameVacuumProperty.MAP_BACKUP_STATUS)
+            if (
+                self.status.map_recovery_status
+                and self.status.map_recovery_status > DreameVacuumMapRecoveryStatus.IDLE.value
+            ):
+                forced_properties.append(DreameVacuumProperty.MAP_RECOVERY_STATUS)
+
+            if self.capability.self_wash_base and (
+                recently_active or self.status.self_wash_base_status > DreameVacuumSelfWashBaseStatus.IDLE
+            ):
+                forced_properties.append(DreameVacuumProperty.SELF_WASH_BASE_STATUS)
+
+            if self.capability.auto_empty_base:
+                if recently_active or self.status.auto_empty_status in (
+                    DreameVacuumAutoEmptyStatus.ACTIVE,
+                    DreameVacuumAutoEmptyStatus.RETURNING,
+                ):
+                    forced_properties.extend(
+                        [DreameVacuumProperty.AUTO_EMPTY_STATUS, DreameVacuumProperty.DUST_COLLECTION]
+                    )
+                elif self.status.dust_collection is DreameVacuumDustCollection.OVER_USE:
+                    forced_properties.append(DreameVacuumProperty.DUST_COLLECTION)
+
+            if (self.capability.dust_bag_drying or self.capability.manual_dust_bag_drying) and recently_active:
+                forced_properties.append(DreameVacuumProperty.DUST_BAG_DRYING_STATUS)
+
+            if (
+                recently_active
+                or (self.status.status > DreameVacuumStatus.IDLE and self.status.status)
+                or (self.status.state > 0 and self.status.state)
+            ):
+                forced_properties.append(DreameVacuumProperty.STATUS)
+                forced_properties.append(DreameVacuumProperty.STATE)
+                forced_properties.append(DreameVacuumProperty.CHARGING_STATUS)
+
+            if recently_active or self.status.task_status > DreameVacuumTaskStatus.COMPLETED:
+                forced_properties.append(DreameVacuumProperty.TASK_STATUS)
+
+            if self.capability.task_type and (recently_active or self.status.task_type > DreameVacuumTaskType.IDLE):
+                forced_properties.append(DreameVacuumProperty.TASK_TYPE)
+
+            if recently_active or self.status.has_error or self.status.has_warning or self.status.faults:
+                forced_properties.extend([DreameVacuumProperty.ERROR, DreameVacuumProperty.FAULTS])
+
+            if recently_active or self.status.cleaning_paused:
+                forced_properties.append(DreameVacuumProperty.CLEANING_PAUSED)
+
+            if recently_active or self.status.draining:
+                forced_properties.append(DreameVacuumProperty.DRAINAGE_STATUS)
+
+            if recently_active or self.capability.washboard_cleaning_status and self.status.station_cleaning:
+                forced_properties.append(DreameVacuumProperty.WASHBOARD_CLEANING_STATUS)
+
+            if self._consumable_change:
+                forced_properties.extend(consumable_properties)
+
+            if forced_properties:
+                force_request_properties = True
+                properties = forced_properties
 
         try:
             if self._protocol.dreame_cloud and (not self.device_connected or not self.cloud_connected):
@@ -3665,69 +3842,118 @@ class DreameVacuumDevice:
 
             if not self._protocol.dreame_cloud or force_request_properties:
                 self._request_properties(properties)
-            elif self.status.map_backup_status:
-                self._request_properties([DreameVacuumProperty.MAP_BACKUP_STATUS])
-            elif self.status.map_recovery_status:
-                self._request_properties([DreameVacuumProperty.MAP_RECOVERY_STATUS])
         except Exception as ex:
             raise DeviceException(ex) from None
 
-        if self._dirty_data:
-            for k, v in copy.deepcopy(self._dirty_data).items():
-                if time.time() - v.update_time >= self._restore_timeout:
-                    if v.previous_value is not None:
-                        value = self.data.get(k)
-                        if value is None or v.value == value:
-                            _LOGGER.info(
-                                "Property %s Value Restored: %s <- %s",
-                                DreameVacuumProperty(k).name,
-                                v.previous_value,
-                                value,
-                            )
-                            self.data[k] = v.previous_value
-                            if k in self._property_update_callback:
-                                for callback in self._property_update_callback[k]:
-                                    callback(v.previous_value)
+        if self._dirty_data or self._dirty_auto_switch_data or self._dirty_ai_data:
+            dirty_now = time.time()
+            expired_data: dict[int, DirtyData] = {}
+            expired_auto_switch: dict[str, DirtyData] = {}
+            expired_ai: dict[str, DirtyData] = {}
 
-                            self._property_changed(False)
-                            self.schedule_update(1, True)
-                    del self._dirty_data[k]
+            if self._dirty_data:
+                for k, v in list(self._dirty_data.items()):
+                    if dirty_now - v.update_time >= self._restore_timeout:
+                        expired_data[k] = v
 
-        if self._dirty_auto_switch_data:
-            for k, v in copy.deepcopy(self._dirty_auto_switch_data).items():
-                if time.time() - v.update_time >= self._restore_timeout:
-                    if v.previous_value is not None:
-                        value = self.auto_switch_data.get(k)
-                        ## TODO
-                        # if value is None or v.value == value:
-                        #    _LOGGER.info(
-                        #        "Property %s Value Restored: %s <- %s",
-                        #        k,
-                        #        v.previous_value,
-                        #        value,
-                        #    )
-                        #    self.auto_switch_data[k] = v.previous_value
-                        #    self._property_changed(False)
-                        #    self.schedule_update(1, True)
-                    del self._dirty_auto_switch_data[k]
+            if self._dirty_auto_switch_data:
+                for k, v in list(self._dirty_auto_switch_data.items()):
+                    if dirty_now - v.update_time >= self._restore_timeout:
+                        expired_auto_switch[k] = v
 
-        if self._dirty_ai_data:
-            for k, v in copy.deepcopy(self._dirty_ai_data).items():
-                if time.time() - v.update_time >= self._restore_timeout:
-                    if v.previous_value is not None:
-                        value = self.ai_data.get(k)
-                        ## TODO
-                        # if value is None or v.value == value:
-                        #    _LOGGER.info(
-                        #        "AI Property %s Value Restored: %s <- %s",
-                        #        k,
-                        #        v.previous_value,
-                        #        value,
-                        #    )
-                        #    self.ai_data[k] = v.previous_value
-                        #    self._property_changed(False)
-                        #    self.schedule_update(1, True)
-                    del self._dirty_ai_data[k]
+            if self._dirty_ai_data:
+                for k, v in list(self._dirty_ai_data.items()):
+                    if dirty_now - v.update_time >= self._restore_timeout:
+                        expired_ai[k] = v
+
+            if expired_data or expired_auto_switch or expired_ai:
+                properties_to_read: list[DreameVacuumProperty] = []
+                for k in expired_data:
+                    if k in DreameVacuumProperty._value2member_map_:
+                        properties_to_read.append(DreameVacuumProperty(k))
+                if expired_auto_switch:
+                    properties_to_read.append(DreameVacuumProperty.AUTO_SWITCH_SETTINGS)
+                if expired_ai:
+                    properties_to_read.append(DreameVacuumProperty.AI_OBSTACLE_DETECTION)
+
+                if properties_to_read:
+                    try:
+                        self._request_properties(properties_to_read)
+                    except Exception as ex:
+                        _LOGGER.debug("Failed to read dirty properties before restore: %s", ex)
+
+                restored = False
+                mopping_setting_changed = False
+                for k, v in expired_data.items():
+                    if self._dirty_data.get(k) is v and time.time() - v.update_time >= self._restore_timeout:
+                        if v.previous_value is not None:
+                            value = self.data.get(k)
+                            if (value is None or v.value == value) and value != v.previous_value:
+                                _LOGGER.info(
+                                    "Property %s Value Restored: %s <- %s",
+                                    DreameVacuumProperty(k).name,
+                                    v.previous_value,
+                                    value,
+                                )
+                                self.data[k] = v.previous_value
+                                if k in self._property_update_callback:
+                                    for callback in self._property_update_callback[k]:
+                                        callback(value)
+                                restored = True
+                        del self._dirty_data[k]
+
+                for k, v in expired_auto_switch.items():
+                    if (
+                        self._dirty_auto_switch_data.get(k) is v
+                        and time.time() - v.update_time >= self._restore_timeout
+                    ):
+                        if v.previous_value is not None and self.auto_switch_data is not None:
+                            value = self.auto_switch_data.get(k)
+                            if (value is None or v.value == value) and value != v.previous_value:
+                                _LOGGER.info(
+                                    "Property %s Value Restored: %s <- %s",
+                                    k,
+                                    v.previous_value,
+                                    value,
+                                )
+                                self.auto_switch_data[k] = v.previous_value
+                                if (
+                                    k == DreameVacuumAutoSwitchProperty.MOPPING_MODE.name
+                                    or k == DreameVacuumAutoSwitchProperty.CUSTOM_MOPPING_MODE.name
+                                ):
+                                    mopping_setting_changed = True
+                                elif k == DreameVacuumAutoSwitchProperty.CLEANGENIUS.name and self._map_manager:
+                                    self._map_manager.editor.refresh_map()
+                                restored = True
+                        del self._dirty_auto_switch_data[k]
+
+                for k, v in expired_ai.items():
+                    if self._dirty_ai_data.get(k) is v and time.time() - v.update_time >= self._restore_timeout:
+                        if v.previous_value is not None and self.ai_data is not None:
+                            value = self.ai_data.get(k)
+                            if (value is None or v.value == value) and value != v.previous_value:
+                                _LOGGER.info(
+                                    "AI Property %s Value Restored: %s <- %s",
+                                    k,
+                                    v.previous_value,
+                                    value,
+                                )
+                                self.ai_data[k] = v.previous_value
+                                if (
+                                    k == DreameVacuumAIProperty.AI_PET_DETECTION.name
+                                    or k == DreameVacuumAIProperty.AI_FLUID_DETECTION.name
+                                ):
+                                    self._map_property_changed(value)
+                                restored = True
+                        del self._dirty_ai_data[k]
+
+                if mopping_setting_changed:
+                    self._calculate_self_clean_area_limits()
+
+                if restored:
+                    self._last_settings_request = 0
+                    self._property_changed(False)
+                    self.schedule_update(1, True)
 
         if self._consumable_change:
             self._consumable_change = False
@@ -4391,6 +4617,53 @@ class DreameVacuumDevice:
             properties[DreameVacuumProperty.SILENT_DRYING] = 0
         self.set_properties(properties)
 
+    def set_obstacle_crossing(self, value: int) -> bool:
+        if (
+            self.capability.clearance_leg_obstacle_crossing
+            and self.get_property(DreameVacuumProperty.CLEARANCE_LEG_OBSTACLE_CROSSING) == 0
+        ):
+            return self.set_properties(
+                {
+                    DreameVacuumProperty.CLEARANCE_LEG_OBSTACLE_CROSSING: 1,
+                    DreameVacuumProperty.OBSTACLE_CROSSING: value,
+                }
+            )
+        return self.set_property(DreameVacuumProperty.OBSTACLE_CROSSING, value)
+
+    def set_stain_recognition(self, value: int) -> bool:
+        bit = DreameVacuumAIProperty.AI_FLUID_DETECTION.value
+        ai_value = self.get_property(DreameVacuumProperty.AI_OBSTACLE_DETECTION)
+        if value > 0:
+            ai_value |= bit
+        else:
+            ai_value &= -(bit + 1)
+            if self.capability.active_light_enhanced_detection and not (
+                ai_value & DreameVacuumAIProperty.LARGE_PARTICLES_BOOST.value
+            ):
+                ai_value &= -(DreameVacuumAIProperty.ACTIVE_LIGHT_ENHANCED_DETECTION.value + 1)
+        return self.set_properties(
+            {
+                DreameVacuumProperty.AI_OBSTACLE_DETECTION: ai_value,
+                DreameVacuumProperty.STAIN_RECOGNITION: max(value - 1, 0),
+            }
+        )
+
+    def set_large_particles_boost(self, value: int) -> bool:
+        bit = DreameVacuumAIProperty.LARGE_PARTICLES_BOOST.value
+        ai_value = self.get_property(DreameVacuumProperty.AI_OBSTACLE_DETECTION)
+        if value:
+            ai_value |= bit
+        else:
+            ai_value &= -(bit + 1)
+            if self.capability.active_light_enhanced_detection and not (
+                ai_value & DreameVacuumAIProperty.AI_FLUID_DETECTION.value
+            ):
+                ai_value &= -(DreameVacuumAIProperty.ACTIVE_LIGHT_ENHANCED_DETECTION.value + 1)
+        return self.set_properties({DreameVacuumProperty.AI_OBSTACLE_DETECTION: ai_value})
+
+    def set_lower_hatch_control(self, value: int) -> bool:
+        return self.set_property(DreameVacuumProperty.LOWER_HATCH_CONTROL, 1 if value == 1 else 2)
+
     def delete_scheduled_task(self, schedule_id) -> dict[str, Any] | None:
         """Delete a scheduled task."""
         found = False
@@ -4766,10 +5039,18 @@ class DreameVacuumDevice:
         cleaning_times: int | list[int],
         suction_level: int | list[int],
         water_volume: int | list[int],
+        water_stain_cleaning: bool = False,
     ) -> dict[str, Any] | None:
         """Clean selected area."""
         if self.status.draining or self.status.self_repairing:
             raise UnavailableException(key="unavailable_while_draining")
+
+        if water_stain_cleaning:
+            if not (self.capability.water_stain_cleaning and self.capability.mop_pad_lifting):
+                raise NotSupportedException(feature="water_stain_cleaning")
+
+            if not self.status.water_tank_or_mop_installed:
+                raise UnavailableException(action="mopping")
 
         if not isinstance(zones, list) or not zones:
             raise InvalidActionException(key="invalid_coordinates", coordinates=zones)
@@ -4872,9 +5153,13 @@ class DreameVacuumDevice:
         if self.capability.cleaning_progress:
             self._update_property(DreameVacuumProperty.CLEANING_PROGRESS, 0)
 
+        data = {"areas": areas}
+        if water_stain_cleaning:
+            data["waterstain"] = 1
+
         response = self.start_custom(
             DreameVacuumStatus.ZONE_CLEANING.value,
-            str(json.dumps({"areas": areas}, separators=(",", ":"))).replace(" ", ""),
+            str(json.dumps(data, separators=(",", ":"))).replace(" ", ""),
         )
         if not response or response.get("code") != 0:
             if current_map:
@@ -4890,10 +5175,18 @@ class DreameVacuumDevice:
         suction_level: int | list[int] | None = None,
         water_volume: int | list[int] | None = None,
         timestamp: int | None = None,
+        water_stain_cleaning: bool = False,
     ) -> dict[str, Any] | None:
         """Clean selected segment using id."""
         if self.status.draining or self.status.self_repairing:
             raise UnavailableException(key="unavailable_while_draining")
+
+        if water_stain_cleaning:
+            if not (self.capability.water_stain_cleaning and self.capability.mop_pad_lifting):
+                raise NotSupportedException(feature="water_stain_cleaning")
+
+            if not self.status.water_tank_or_mop_installed:
+                raise UnavailableException(action="mopping")
 
         if self.status.current_map and not self.status.has_saved_map:
             raise UnavailableException(key="unavailable_on_current_map")
@@ -4974,6 +5267,8 @@ class DreameVacuumDevice:
         data = {"selects": cleanlist}
         if timestamp is not None:
             data["timestamp"] = timestamp
+        if water_stain_cleaning:
+            data["waterstain"] = 1
 
         response = self.start_custom(
             DreameVacuumStatus.SEGMENT_CLEANING.value,
@@ -4991,10 +5286,18 @@ class DreameVacuumDevice:
         cleaning_times: int | list[int] | None,
         suction_level: int | list[int] | None,
         water_volume: int | list[int] | None,
+        water_stain_cleaning: bool = False,
     ) -> dict[str, Any] | None:
         """Clean 1.5 square meters area of selected points."""
         if self.status.draining or self.status.self_repairing:
             raise UnavailableException(key="unavailable_while_draining")
+
+        if water_stain_cleaning:
+            if not (self.capability.water_stain_cleaning and self.capability.mop_pad_lifting):
+                raise NotSupportedException(feature="water_stain_cleaning")
+
+            if not self.status.water_tank_or_mop_installed:
+                raise UnavailableException(action="mopping")
 
         if not isinstance(points, list) or not points:
             raise InvalidActionException(key="invalid_coordinates", coordinates=points)
@@ -5083,9 +5386,13 @@ class DreameVacuumDevice:
         if self.capability.cleaning_progress:
             self._update_property(DreameVacuumProperty.CLEANING_PROGRESS, 0)
 
+        data = {"points": cleanlist}
+        if water_stain_cleaning:
+            data["waterstain"] = 1
+
         response = self.start_custom(
             DreameVacuumStatus.SPOT_CLEANING.value,
-            str(json.dumps({"points": cleanlist}, separators=(",", ":"))).replace(" ", ""),
+            str(json.dumps(data, separators=(",", ":"))).replace(" ", ""),
         )
         if not response or response.get("code") != 0:
             if current_map:
@@ -5506,7 +5813,7 @@ class DreameVacuumDevice:
                 DreameVacuumProperty.SELF_WASH_BASE_STATUS,
                 DreameVacuumSelfWashBaseStatus.DRYING.value,
             )
-            if self.status.dust_bag_drying:
+            if self.status.drying_dust_bag:
                 self.stop_dust_bag_drying()
             response = self.start_self_wash_base("3,1")
             if not response or response.get("code") != 0:
@@ -5530,13 +5837,13 @@ class DreameVacuumDevice:
 
     def toggle_dust_bag_drying(self) -> dict[str, Any] | None:
         """Toggle drying the dust bag."""
-        if self.status.dust_bag_drying_available and self.status.dust_bag_drying:
+        if self.status.dust_bag_drying_available and self.status.drying_dust_bag:
             return self.stop_dust_bag_drying()
         return self.start_dust_bag_drying()
 
     def start_dust_bag_drying(self) -> dict[str, Any] | None:
         """Start drying the dust bag."""
-        if self.status.dust_bag_drying_available and not self.status.dust_bag_drying:
+        if self.status.dust_bag_drying_available and not self.status.drying_dust_bag:
             current = self.get_property(DreameVacuumProperty.DUST_BAG_DRYING_STATUS)
             self._update_property(
                 DreameVacuumProperty.DUST_BAG_DRYING_STATUS,
@@ -5552,7 +5859,7 @@ class DreameVacuumDevice:
 
     def stop_dust_bag_drying(self) -> dict[str, Any] | None:
         """Stop drying the dust bag."""
-        if self.status.dust_bag_drying_available and self.status.dust_bag_drying:
+        if self.status.dust_bag_drying_available and self.status.drying_dust_bag:
             current = self.get_property(DreameVacuumProperty.DUST_BAG_DRYING_STATUS)
             self._update_property(
                 DreameVacuumProperty.DUST_BAG_DRYING_STATUS,
@@ -5893,7 +6200,6 @@ class DreameVacuumDevice:
                 DreameVacuumErrorCode.BATTERY_LOW.value,
                 DreameVacuumErrorCode.REMOVE_MOP.value,
                 DreameVacuumErrorCode.MOP_REMOVED_2.value,
-                DreameVacuumErrorCode.LOW_BATTERY_TURN_OFF.value,
                 DreameVacuumErrorCode.SLIPPERY_FLOOR.value,
                 DreameVacuumErrorCode.UNKNOWN_ERROR.value,
                 DreameVacuumErrorCode.CLEAN_MOP_PAD.value,
@@ -6079,8 +6385,12 @@ class DreameVacuumDevice:
                 raise NotSupportedException(feature="ai_property")
             current_value = self.get_ai_property(prop)
 
-            self._dirty_ai_data[prop.name] = DirtyData(value, current_value, time.time())
+            previous_dirty = self._dirty_ai_data.get(prop.name)
+            previous_value = previous_dirty.previous_value if previous_dirty is not None else current_value
+            dirty = DirtyData(value, previous_value, time.time())
+            self._dirty_ai_data[prop.name] = dirty
             self.ai_data[prop.name] = value
+            self._last_change = time.time()
             ai_value = self.get_property(DreameVacuumProperty.AI_OBSTACLE_DETECTION)
             self._property_changed(False)
             result = None
@@ -6098,15 +6408,26 @@ class DreameVacuumDevice:
                         current_value,
                         value,
                     )
-                    if prop.name in self._dirty_ai_data:
+                    if self._dirty_ai_data.get(prop.name) is dirty:
+                        if previous_dirty is not None:
+                            previous_dirty.previous_value = dirty.previous_value
+                            self._dirty_ai_data[prop.name] = previous_dirty
+                        else:
+                            del self._dirty_ai_data[prop.name]
+                        self.ai_data[prop.name] = current_value
+                        self._property_changed(False)
+                else:
+                    if self._dirty_ai_data.get(prop.name) is dirty:
+                        dirty.update_time = time.time()
+            except Exception as ex:
+                if self._dirty_ai_data.get(prop.name) is dirty:
+                    if previous_dirty is not None:
+                        previous_dirty.previous_value = dirty.previous_value
+                        self._dirty_ai_data[prop.name] = previous_dirty
+                    else:
                         del self._dirty_ai_data[prop.name]
                     self.ai_data[prop.name] = current_value
                     self._property_changed(False)
-            except Exception as ex:
-                if prop.name in self._dirty_ai_data:
-                    del self._dirty_ai_data[prop.name]
-                self.ai_data[prop.name] = current_value
-                self._property_changed(False)
             return result
 
     def set_auto_switch_property(
@@ -6117,8 +6438,12 @@ class DreameVacuumDevice:
                 raise NotSupportedException(feature="ai_property")
             current_value = self.get_auto_switch_property(prop)
             if current_value != value:
-                self._dirty_auto_switch_data[prop.name] = DirtyData(value, current_value, time.time())
+                previous_dirty = self._dirty_auto_switch_data.get(prop.name)
+                previous_value = previous_dirty.previous_value if previous_dirty is not None else current_value
+                dirty = DirtyData(value, previous_value, time.time())
+                self._dirty_auto_switch_data[prop.name] = dirty
                 self.auto_switch_data[prop.name] = value
+                self._last_change = time.time()
                 self._property_changed(True)
                 result = None
                 if prop is DreameVacuumAutoSwitchProperty.CLEANGENIUS and self._map_manager:
@@ -6151,19 +6476,27 @@ class DreameVacuumDevice:
                             current_value,
                             value,
                         )
-                        if prop.name in self._dirty_auto_switch_data:
+                        if self._dirty_auto_switch_data.get(prop.name) is dirty:
+                            if previous_dirty is not None:
+                                previous_dirty.previous_value = dirty.previous_value
+                                self._dirty_auto_switch_data[prop.name] = previous_dirty
+                            else:
+                                del self._dirty_auto_switch_data[prop.name]
+                            self.auto_switch_data[prop.name] = current_value
+                            self._property_changed(False)
+                    else:
+                        _LOGGER.info("Update Property: %s: %s -> %s", prop.name, current_value, value)
+                        if self._dirty_auto_switch_data.get(prop.name) is dirty:
+                            dirty.update_time = time.time()
+                except:
+                    if self._dirty_auto_switch_data.get(prop.name) is dirty:
+                        if previous_dirty is not None:
+                            previous_dirty.previous_value = dirty.previous_value
+                            self._dirty_auto_switch_data[prop.name] = previous_dirty
+                        else:
                             del self._dirty_auto_switch_data[prop.name]
                         self.auto_switch_data[prop.name] = current_value
                         self._property_changed(False)
-                    else:
-                        _LOGGER.info("Update Property: %s: %s -> %s", prop.name, current_value, value)
-                        if prop.name in self._dirty_auto_switch_data:
-                            self._dirty_auto_switch_data[prop.name].update_time = time.time()
-                except:
-                    if prop.name in self._dirty_auto_switch_data:
-                        del self._dirty_auto_switch_data[prop.name]
-                    self.auto_switch_data[prop.name] = current_value
-                    self._property_changed(False)
                 return result
         elif self.capability.self_wash_base and prop == DreameVacuumAutoSwitchProperty.AUTO_DRYING:
             return self.set_property(DreameVacuumProperty.INTELLIGENT_RECOGNITION, int(value))
@@ -8067,9 +8400,6 @@ class DreameVacuumDevice:
     def _update_interval(self) -> float:
         """Dynamic update interval of the device for the timer."""
         now = time.time()
-        if self.status.map_backup_status or self.status.map_recovery_status:
-            return 2
-
         if self._last_update_failed:
             dt = now - self._last_update_failed
             if dt <= 60:
@@ -8077,6 +8407,12 @@ class DreameVacuumDevice:
             if dt <= 300:
                 return 10
             return 30
+
+        if (
+            self.status.map_backup_status == DreameVacuumMapBackupStatus.RUNNING.value
+            or self.status.map_recovery_status == DreameVacuumMapRecoveryStatus.RUNNING.value
+        ):
+            return 2
 
         if now - self._last_change <= 60 or self.status.active or self.status.started:
             return 3 if self.status.active or not self._protocol.prefer_cloud else 5
@@ -8089,7 +8425,7 @@ class DreameVacuumDevice:
         """Dynamic map update interval for the map manager."""
         if self._map_manager:
             if self._protocol.dreame_cloud:
-                return 10 if self.status.active else 30
+                return 5 if self.status.active else 30
             now = time.time()
             if now - self._last_map_request <= 120 or now - self._last_change <= 60:
                 return 2.5 if self.status.active or self.status.started else 5
@@ -8154,6 +8490,9 @@ _NAMED_ATTRIBUTES = {
     "SCRAPER_FREQUENCY": NamedAttribute("always", "scraper_frequency"),
     "AUTO_LDS_COVERAGE": NamedAttribute("available"),
     "SELF_CLEAN_FREQUENCY": NamedAttribute("available"),
+    "OBSTACLE_CROSSING": NamedAttribute("always"),
+    "STREAMING_VOICE_PROMPT": NamedAttribute("always"),
+    "STAIN_RECOGNITION": NamedAttribute("available", "stain_recognition"),
 }
 
 
@@ -8206,6 +8545,9 @@ class DreameVacuumDeviceStatus:
         self.low_lying_area_frequency_list = {v: k for k, v in LOW_LYING_AREA_FREQUENCY_TO_NAME.items()}
         self.scraper_frequency_list = {v: k for k, v in SCRAPER_FREQUENCY_TO_NAME.items()}
         self.auto_lds_coverage_list = {v: k for k, v in AUTO_LDS_COVERAGE_TO_NAME.items()}
+        self.obstacle_crossing_list = {v: k for k, v in OBSTACLE_CROSSING_TO_NAME.items()}
+        self.streaming_voice_prompt_list = {v: k for k, v in STREAMING_VOICE_PROMPT_TO_NAME.items()}
+        self.stain_recognition_list = {v: k for k, v in STAIN_RECOGNITION_TO_NAME.items()}
         self.drying_time_list = {f"{i}h": i for i in range(2, 5)}
         self.auto_empty_mode_list = {}
         self.segment_cleaning_mode_list = {}
@@ -8234,6 +8576,7 @@ class DreameVacuumDeviceStatus:
         self.schedule = []
         self.off_peak_charging_config = None
         self.shortcuts = None
+        self.cleaning_progress_info = None
 
     def _get_property(self, prop: DreameVacuumProperty) -> Any:
         """Helper function for accessing a property from device"""
@@ -9163,8 +9506,8 @@ class DreameVacuumDeviceStatus:
                 value = 3
             if self.drying:
                 value = 4
-            elif self.dust_bag_drying:
-                value = 6 if self.dust_bag_drying_paused else 5
+            elif self.drying_dust_bag:
+                value = 6 if self.drying_dust_bag_paused else 5
             if value and self.hot_washing:
                 value = value + 10
             return value
@@ -9994,7 +10337,7 @@ class DreameVacuumDeviceStatus:
         )
 
     @property
-    def dust_bag_drying(self) -> bool:
+    def drying_dust_bag(self) -> bool:
         """Returns true the when device is currently performing dust bag drying."""
         return bool(
             (self._capability.dust_bag_drying or self._capability.manual_dust_bag_drying)
@@ -10005,7 +10348,7 @@ class DreameVacuumDeviceStatus:
         )
 
     @property
-    def dust_bag_drying_paused(self) -> bool:
+    def drying_dust_bag_paused(self) -> bool:
         """Returns true the when dust bag drying is paused."""
         return bool(
             (self._capability.dust_bag_drying or self._capability.manual_dust_bag_drying)
@@ -10538,6 +10881,44 @@ class DreameVacuumDeviceStatus:
         if auto_lds_coverage in DreameVacuumAutoLDSCoverage._value2member_map_:
             return AUTO_LDS_COVERAGE_TO_NAME.get(DreameVacuumAutoLDSCoverage(auto_lds_coverage), STATE_UNKNOWN)
         return STATE_UNKNOWN
+
+    @property
+    def obstacle_crossing(self) -> DreameVacuumObstacleCrossing:
+        value = self._get_property(DreameVacuumProperty.OBSTACLE_CROSSING)
+        if value is not None and value in DreameVacuumObstacleCrossing._value2member_map_:
+            return DreameVacuumObstacleCrossing(value)
+        return DreameVacuumObstacleCrossing.UNKNOWN
+
+    @property
+    def obstacle_crossing_name(self) -> str:
+        return OBSTACLE_CROSSING_TO_NAME.get(self.obstacle_crossing, STATE_UNKNOWN)
+
+    @property
+    def streaming_voice_prompt(self) -> DreameVacuumStreamingVoicePrompt:
+        value = self._device.get_auto_switch_property(DreameVacuumAutoSwitchProperty.STREAMING_VOICE_PROMPT)
+        if value is not None and value in DreameVacuumStreamingVoicePrompt._value2member_map_:
+            return DreameVacuumStreamingVoicePrompt(value)
+        return DreameVacuumStreamingVoicePrompt.UNKNOWN
+
+    @property
+    def streaming_voice_prompt_name(self) -> str:
+        return STREAMING_VOICE_PROMPT_TO_NAME.get(self.streaming_voice_prompt, STATE_UNKNOWN)
+
+    @property
+    def stain_recognition(self) -> DreameVacuumStainRecognition:
+        fluid_detection = self.ai_fluid_detection
+        if fluid_detection is None:
+            return DreameVacuumStainRecognition.UNKNOWN
+        if not fluid_detection:
+            return DreameVacuumStainRecognition.OFF
+        value = self._get_property(DreameVacuumProperty.STAIN_RECOGNITION)
+        if value is not None and value >= 0 and value + 1 in DreameVacuumStainRecognition._value2member_map_:
+            return DreameVacuumStainRecognition(value + 1)
+        return DreameVacuumStainRecognition.UNKNOWN
+
+    @property
+    def stain_recognition_name(self) -> str:
+        return STAIN_RECOGNITION_TO_NAME.get(self.stain_recognition, STATE_UNKNOWN)
 
     @property
     def detergent_status(self) -> DreameVacuumDetergentStatus:
@@ -11086,9 +11467,13 @@ class DreameVacuumDeviceStatus:
             (DreameVacuumAIProperty.AI_OBSTACLE_PICTURE, True),
             (DreameVacuumAIProperty.AI_OBSTACLE_IMAGE_UPLOAD, True),
             (DreameVacuumAIProperty.PET_FOCUSED_DETECTION, True),
-            (DreameVacuumAutoSwitchProperty.STREAMING_VOICE_PROMPT, True),
+            (DreameVacuumAutoSwitchProperty.STREAMING_VOICE_PROMPT, not capability.quiet_streaming_voice_prompt),
         )
         add(capability.large_particles_boost, (DreameVacuumAIProperty.LARGE_PARTICLES_BOOST, True))
+        add(
+            capability.fluid_detection and capability.stain_recognition,
+            (DreameVacuumProperty.STAIN_RECOGNITION, False),
+        )
         add(
             capability.self_wash_base and capability.hot_washing and not capability.smart_mop_washing,
             (DreameVacuumAutoSwitchProperty.HOT_WASHING, True),
@@ -11113,7 +11498,14 @@ class DreameVacuumDeviceStatus:
         )
         add(capability.mop_pressure, (DreameVacuumProperty.MOP_PRESSURE, False))
         add(capability.mop_temperature, (DreameVacuumProperty.MOP_TEMPERATURE, False))
-        add(capability.obstacle_crossing, (DreameVacuumProperty.OBSTACLE_CROSSING, False))
+        add(
+            capability.obstacle_crossing,
+            (DreameVacuumProperty.OBSTACLE_CROSSING, not capability.intelligent_obstacle_crossing),
+        )
+        add(
+            capability.clearance_leg_obstacle_crossing,
+            (DreameVacuumProperty.CLEARANCE_LEG_OBSTACLE_CROSSING, True),
+        )
         add(
             capability.dust_bag_drying or capability.manual_dust_bag_drying,
             (DreameVacuumProperty.DUST_BAG_DRYING_STATUS, False),
@@ -11159,7 +11551,7 @@ class DreameVacuumDeviceStatus:
             ),
         )
         add(capability.self_wash_base, (DreameVacuumProperty.SELF_CLEAN, True))
-        add(capability.dust_bag_drying, (DreameVacuumProperty.DUST_BAG_DRYING, True))
+        add(capability.manual_dust_bag_drying, (DreameVacuumProperty.DUST_BAG_DRYING, True))
         add(capability.active_suspension, (DreameVacuumProperty.ACTIVE_SUSPENSION_CROSSING, True))
         add(capability.auto_change_mop, (DreameVacuumProperty.AUTO_CHANGE_MOP, True))
         add(capability.dynamic_obstacle_cleaning, (DreameVacuumProperty.DYNAMIC_OBSTACLE_CLEANING, True))
@@ -11168,6 +11560,14 @@ class DreameVacuumDeviceStatus:
         add(capability.scraper_frequency, (DreameVacuumProperty.SCRAPER_FREQUENCY, False))
         add(capability.battery_charge_level, (DreameVacuumProperty.BATTERY_CHARGE_LEVEL, False))
         add(capability.auto_empty_area, (DreameVacuumProperty.AUTO_EMPTY_AREA, False))
+        add(capability.power_saving, (DreameVacuumProperty.POWER_SAVING, True))
+        add(capability.minimal_voice_prompts, (DreameVacuumProperty.MINIMAL_VOICE_PROMPTS, True))
+        add(
+            capability.active_light_enhanced_detection,
+            (DreameVacuumAIProperty.ACTIVE_LIGHT_ENHANCED_DETECTION, True),
+        )
+        add(capability.hatch_control, (DreameVacuumProperty.LOWER_HATCH_CONTROL, False))
+        add(capability.customize_wake_word, (DreameVacuumProperty.DISABLE_VOICE_WAKE_UP, True))
 
         for prop in properties:
             property = prop[0]
@@ -11190,6 +11590,8 @@ class DreameVacuumDeviceStatus:
                             or (named.options_gate == "customized" and customized)
                             else []
                         )
+                elif property is DreameVacuumProperty.LOWER_HATCH_CONTROL:
+                    value = bool(value == 1)
                 elif property is DreameVacuumProperty.CUSTOMIZED_CLEANING:
                     value = bool(value and not self.zone_cleaning and not self.spot_cleaning and self.has_saved_map)
                 elif property is DreameVacuumProperty.SCHEDULED_CLEAN:
