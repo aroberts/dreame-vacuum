@@ -1,6 +1,7 @@
 # aroberts/dreame-vacuum
 
-Fork of [Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) (MIT), based on upstream `v2.0.3`.
+Fork of [Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) (MIT).
+The upstream sync rebuilds the fork on each upstream release (see [remote-sync.md](remote-sync.md)).
 It runs a Dreame L20 Ultra.
 
 The fork removes the paid Dreame Vacuum Card (DVC) code and carries a few fixes and features from other forks.
